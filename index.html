@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Audio Visualizer</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { background: #06060f; color: #ccc; font-family: sans-serif; display: flex; flex-direction: column; align-items: center; min-height: 100vh; padding: 16px; gap: 12px; }
+    canvas { border-radius: 12px; width: 100%; max-width: 900px; display: block; }
+    .controls { display: flex; gap: 12px; flex-wrap: wrap; justify-content: center; }
+    button { background: transparent; border: 0.5px solid rgba(255,255,255,0.25); color: #ccc; padding: 6px 16px; border-radius: 8px; cursor: pointer; font-size: 13px; }
+    button:hover { background: rgba(255,255,255,0.08); }
+    label { font-size: 12px; color: #888; display: flex; align-items: center; gap: 6px; }
+    input[type=file] { font-size: 12px; color: #aaa; }
+    input[type=range] { width: 80px; accent-color: #a07fff; }
+    #status { font-size: 12px; color: #555; }
+    #phaseLabel { font-size: 11px; color: rgba(255,255,255,0.3); letter-spacing: 0.15em; height: 16px; }
+  </style>
+</head>
+<body>
+  <div id="phaseLabel"></div>
+  <canvas id="viz"></canvas>
+
+  <div class="controls">
+    <label>
+      音楽ファイル
+      <input type="file" id="audioFile" accept="audio/*">
+    </label>
+    <button id="micBtn">&#127908; マイク</button>
+    <button id="demoBtn">&#9654; デモ</button>
+  </div>
+
+  <div class="controls">
+    <label>感度 <input type="range" id="sensitivity" min="0.5" max="4" step="0.1" value="1.8"></label>
+    <label>波の速度 <input type="range" id="waveSpeed" min="0.3" max="3" step="0.1" value="1"></label>
+    <label>残像 <input type="range" id="trail" min="0.02" max="0.9" step="0.02" value="0.15"></label>
+  </div>
+
+  <p id="status">デモモードを押してスタート</p>
+
+<script>
+const canvas = document.getElementById('viz');
+const ctx = canvas.getContext('2d');
+const phaseLabel = document.getElementById('phaseLabel');
+
+function resize() {
+  const w = Math.min(window.innerWidth - 32, 900);
+  const h = Math.round(w * 400 / 660);
+  canvas.width = w;
+  canvas.height = h;
+}
+resize();
+window.addEventListener('resize', () => { resize(); ctx.fillStyle='#06060f'; ctx.fillRect(0,0,canvas.width,canvas.height); });
+
+let W, H, CX, CY;
+function dims() { W=canvas.width; H=canvas.height; CX=W/2; CY=H/2; }
+dims();
+
+let audioCtx, analyser, dataArr, bufLen;
+let animId, demoMode = false, demoTime = 0;
+let rings = [];
+let globalTime = 0, hue = 0;
+
+const PHASES = ['polygon','star','web','vortex','petal'];
+const PHASE_NAMES = { polygon:'ポリゴン波', star:'スター波', web:'ウェブ', vortex:'渦', petal:'花弁' };
+let phaseIdx = 0, phaseTimer = 0, phaseDur = 9000;
+let currentPhase = 'polygon';
+
+class Ring {
+  constructor(phase, bass, energy, hue0) {
+    dims();
+    this.phase = phase;
+    this.r = 0;
+    this.maxR = Math.max(W, H) * 0.75;
+    this.speed = (60 + energy * 160) * parseFloat(document.getElementById('waveSpeed').value);
+    this.hue = hue0;
+    this.energy = energy;
+    this.bass = bass;
+    this.sides = phase === 'polygon' ? Math.floor(3 + Math.random() * 4) :
+                 phase === 'star'    ? Math.floor(4 + Math.random() * 3) :
+                 phase === 'petal'   ? Math.floor(5 + Math.random() * 4) :
+                 phase === 'web'     ? Math.floor(6 + Math.random() * 4) : 6;
+    this.rotOffset = Math.random() * Math.PI * 2;
+    this.twist = (Math.random() - 0.5) * 0.8;
+    this.alive = true;
+  }
+
+  draw(dt) {
+    dims();
+    this.r += this.speed * dt;
+    if (this.r > this.maxR) { this.alive = false; return; }
+    const t = this.r / this.maxR;
+    const alpha = (1 - t) * 0.85 * Math.min(1, this.r / 40);
+    if (alpha < 0.01) return;
+
+    const h1 = this.hue % 360;
+    const h2 = (this.hue + 130) % 360;
+    const h3 = (this.hue + 250) % 360;
+    const col = (h, a) => `hsla(${h},95%,65%,${a})`;
+
+    ctx.save();
+    ctx.translate(CX, CY);
+
+    if (this.phase === 'polygon') {
+      const n = this.sides, rot = this.rotOffset + t * 0.6;
+      ctx.beginPath();
+      for (let i = 0; i <= n; i++) {
+        const a = (Math.PI * 2 / n) * i + rot;
+        const bulge = this.r * (1 + 0.08 * Math.sin(a * n * 2 + globalTime * 2));
+        i===0 ? ctx.moveTo(Math.cos(a)*bulge, Math.sin(a)*bulge)
+              : ctx.lineTo(Math.cos(a)*bulge, Math.sin(a)*bulge);
+      }
+      ctx.strokeStyle = col(h1, alpha);
+      ctx.lineWidth = 1.5 + this.energy * 2 * (1-t);
+      ctx.stroke();
+
+    } else if (this.phase === 'star') {
+      const n = this.sides, rot = this.rotOffset + t * 0.5;
+      const innerR = this.r * (0.45 + 0.1 * Math.sin(globalTime * 3));
+      ctx.beginPath();
+      for (let i = 0; i <= n * 2; i++) {
+        const a = (Math.PI / n) * i + rot;
+        const r2 = i % 2 === 0 ? this.r : innerR;
+        i===0 ? ctx.moveTo(Math.cos(a)*r2, Math.sin(a)*r2)
+              : ctx.lineTo(Math.cos(a)*r2, Math.sin(a)*r2);
+      }
+      ctx.strokeStyle = col(h2, alpha);
+      ctx.lineWidth = 1.4 + this.energy * 1.5 * (1-t);
+      ctx.stroke();
+
+    } else if (this.phase === 'web') {
+      const n = this.sides, rot = this.rotOffset;
+      ctx.beginPath();
+      for (let i = 0; i <= n; i++) {
+        const a = (Math.PI * 2 / n) * i + rot;
+        i===0 ? ctx.moveTo(Math.cos(a)*this.r, Math.sin(a)*this.r)
+              : ctx.lineTo(Math.cos(a)*this.r, Math.sin(a)*this.r);
+      }
+      ctx.strokeStyle = col(h1, alpha * 0.8);
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+      const spokeAlpha = alpha * Math.min(1, this.r / 80) * 0.45;
+      for (let i = 0; i < n; i++) {
+        const a = (Math.PI * 2 / n) * i + rot;
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.lineTo(Math.cos(a)*this.r, Math.sin(a)*this.r);
+        ctx.strokeStyle = col((h2 + i*20)%360, spokeAlpha);
+        ctx.lineWidth = 0.8;
+        ctx.stroke();
+      }
+
+    } else if (this.phase === 'vortex') {
+      const n = 64;
+      ctx.beginPath();
+      for (let i = 0; i <= n; i++) {
+        const a = (Math.PI * 2 / n) * i + this.rotOffset + this.r * this.twist * 0.012 + globalTime * 0.5;
+        const rWave = this.r * (1 + 0.06 * Math.sin(a * 6 + globalTime * 4));
+        i===0 ? ctx.moveTo(Math.cos(a)*rWave, Math.sin(a)*rWave)
+              : ctx.lineTo(Math.cos(a)*rWave, Math.sin(a)*rWave);
+      }
+      ctx.strokeStyle = col(h3, alpha);
+      ctx.lineWidth = 1.5 + this.energy * 1.8 * (1-t);
+      ctx.stroke();
+
+    } else if (this.phase === 'petal') {
+      const n = this.sides, rot = this.rotOffset + t * 0.4;
+      for (let i = 0; i < n; i++) {
+        const a0 = (Math.PI * 2 / n) * i + rot;
+        const a1 = a0 + Math.PI * 2 / n;
+        const am = (a0 + a1) / 2;
+        const bulge = this.r * 1.35;
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.quadraticCurveTo(Math.cos(am)*bulge, Math.sin(am)*bulge,
+                             Math.cos(a1)*this.r, Math.sin(a1)*this.r);
+        ctx.strokeStyle = col((h1 + i * 28) % 360, alpha * 0.75);
+        ctx.lineWidth = 1.3 + this.energy * (1-t);
+        ctx.stroke();
+      }
+    }
+
+    ctx.restore();
+  }
+}
+
+function getEnergy(lo, hi) {
+  if (!dataArr) return 0;
+  let s = 0;
+  for (let i = lo; i < hi && i < dataArr.length; i++) s += dataArr[i];
+  return s / (hi - lo) / 255;
+}
+
+function getDemoData() {
+  const t = demoTime;
+  bufLen = 1024; dataArr = new Uint8Array(1024);
+  const bass = 0.45 + 0.5 * Math.abs(Math.sin(t * 1.1));
+  const mid  = 0.3  + 0.4 * Math.abs(Math.sin(t * 2.7 + 1));
+  const hi   = 0.2  + 0.3 * Math.abs(Math.sin(t * 4.5 + 2));
+  for (let i=0;i<80;i++)    dataArr[i] = bass*255*(1-i/80)+Math.random()*20;
+  for (let i=80;i<350;i++)  dataArr[i] = mid*220*(1-(i-80)/270)+Math.random()*15;
+  for (let i=350;i<1024;i++) dataArr[i] = hi*180*(1-(i-350)/674)+Math.random()*10;
+}
+
+function initAnalyser(src, isStream) {
+  if (audioCtx) audioCtx.close();
+  audioCtx = new (window.AudioContext||window.webkitAudioContext)();
+  analyser = audioCtx.createAnalyser();
+  analyser.fftSize = 2048;
+  analyser.smoothingTimeConstant = 0.82;
+  bufLen = analyser.frequencyBinCount;
+  dataArr = new Uint8Array(bufLen);
+  const node = isStream ? audioCtx.createMediaStreamSource(src) : audioCtx.createMediaElementSource(src);
+  node.connect(analyser);
+  if (!isStream) analyser.connect(audioCtx.destination);
+}
+
+let lastT = null, lastBeat = -99;
+
+function draw(t) {
+  animId = requestAnimationFrame(draw);
+  const dt = lastT === null ? 0.016 : Math.min((t - lastT) / 1000, 0.05);
+  lastT = t;
+  globalTime += dt;
+
+  if (demoMode) { demoTime += dt; getDemoData(); }
+  else if (analyser) analyser.getByteFrequencyData(dataArr);
+
+  const bass = getEnergy(0, 80);
+  const mid  = getEnergy(80, 300);
+  const hi   = getEnergy(300, 800);
+  const energy = bass * 0.65 + mid * 0.25 + hi * 0.1;
+  const s = parseFloat(document.getElementById('sensitivity').value);
+  const spd = parseFloat(document.getElementById('waveSpeed').value);
+
+  hue = (hue + (energy * s * 0.6 + 0.08) * spd) % 360;
+
+  phaseTimer += dt * 1000;
+  if (phaseTimer > phaseDur) {
+    phaseTimer = 0;
+    phaseIdx = (phaseIdx + 1) % PHASES.length;
+    currentPhase = PHASES[phaseIdx];
+    phaseDur = 7000 + Math.random() * 6000;
+  }
+  phaseLabel.textContent = PHASE_NAMES[currentPhase];
+
+  const beatThresh = 0.32 / s;
+  const timeSinceBeat = globalTime - lastBeat;
+  if ((demoMode || analyser) && bass * s > beatThresh && timeSinceBeat > 0.18) {
+    lastBeat = globalTime;
+    rings.push(new Ring(currentPhase, bass, energy * s, hue));
+    if (energy * s > 0.7) {
+      setTimeout(() => rings.push(new Ring(currentPhase, bass, energy * s * 0.6, (hue + 60) % 360)), 80);
+    }
+  }
+
+  if ((demoMode || analyser) && energy * s > 0.15 && Math.random() < energy * s * 0.04) {
+    rings.push(new Ring(currentPhase, bass * 0.5, energy * s * 0.5, (hue + 180) % 360));
+  }
+
+  rings = rings.filter(r => r.alive);
+  if (rings.length > 120) rings.splice(0, rings.length - 120);
+
+  const trail = parseFloat(document.getElementById('trail').value);
+  ctx.fillStyle = `rgba(6,6,16,${trail})`;
+  ctx.fillRect(0, 0, W, H);
+
+  for (const r of rings) r.draw(dt);
+
+  if (demoMode || analyser) {
+    dims();
+    const gr = ctx.createRadialGradient(CX,CY,0,CX,CY,40+energy*s*50);
+    gr.addColorStop(0, `hsla(${hue},90%,80%,${0.15+energy*s*0.3})`);
+    gr.addColorStop(1, `hsla(${hue},90%,50%,0)`);
+    ctx.fillStyle = gr;
+    ctx.beginPath(); ctx.arc(CX,CY,40+energy*s*50,0,Math.PI*2); ctx.fill();
+  }
+}
+
+document.getElementById('audioFile').addEventListener('change', e => {
+  const f = e.target.files[0]; if (!f) return;
+  demoMode = false;
+  const audio = new Audio(URL.createObjectURL(f));
+  audio.crossOrigin = 'anonymous';
+  initAnalyser(audio, false); audio.play();
+  document.getElementById('status').textContent = '再生中: ' + f.name;
+  if (!animId) draw(0);
+});
+
+document.getElementById('micBtn').addEventListener('click', () => {
+  navigator.mediaDevices.getUserMedia({audio:true}).then(stream => {
+    demoMode = false;
+    initAnalyser(stream, true);
+    document.getElementById('status').textContent = 'マイク入力中...';
+    if (!animId) draw(0);
+  }).catch(() => { document.getElementById('status').textContent = 'マイクへのアクセスが拒否されました'; });
+});
+
+document.getElementById('demoBtn').addEventListener('click', () => {
+  demoMode = !demoMode;
+  document.getElementById('demoBtn').textContent = demoMode ? '⏸ 停止' : '▶ デモ';
+  document.getElementById('status').textContent = demoMode ? 'デモ再生中' : '停止しました';
+  if (demoMode && !animId) draw(0);
+});
+
+ctx.fillStyle = '#06060f';
+ctx.fillRect(0,0,canvas.width,canvas.height);
+</script>
+</body>
+</html>
